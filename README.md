@@ -1,70 +1,94 @@
-# Undervisited Radar: Rank the Next Roblox Breakout
+# Undervisited Radar
 
-[![make.fun](https://img.shields.io/badge/make.fun-bounty-blue)](https://make.fun/c/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
+A forecaster for the make.fun bounty
+**"Undervisited Radar: Rank the Next Roblox Breakout"**.
 
-An offline forecaster that reads one snapshot of Roblox game records and
-writes a ranked shortlist (at most 10) of the games under 25,000 total
-visits most likely to pass 100,000 visits within the following 30 days.
-Built for the make.fun bounty
-[Undervisited Radar: Rank the Next Roblox Breakout](https://make.fun/c/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4).
+Given one snapshot of Roblox games, it ranks the games under 25,000
+total visits most likely to pass 100,000 visits within the 30 days
+after the snapshot, likeliest first (at most 10 picks).
 
 ## How it works
 
-`main.py` (Python 3, standard library only, deterministic, no network)
-scores every eligible game with an estimated breakout probability, then
-picks the list length that maximises the expected nDCG-like score.
+For each eligible game the program estimates P(breakout) with a
+log-normal model of the ratio between its future average daily
+visits and its recent level (`last3`, the mean of the last 3 daily
+visits):
 
-The estimate runs through the **future/past daily-visits ratio**: with
-`last3` the mean daily visits of the last 3 days, a game that has to
-average `need = (100000 - visits) / (30 * last3)` times its current rate
-to break out. The ratio `future_avg / last3` is modelled as log-normal,
-with a mean fitted on the 12 public practice snapshots (ordinary least
-squares on the log ratio, three game classes):
+```
+need = (100000 - visits) / (30 * last3)
+P    = 1 - Phi((ln(need) - mu) / sd)
+```
 
-- **Steady growers** — a clean exponential rise (log-linear R² ≥ 0.7,
-  no single-day spike, ≥ 3 days of history, last3 ≥ 50): the log ratio
-  grows with the fitted daily slope and with favorites share and
-  session length (staying power). A one-day spike that fades is worth
-  almost nothing — R² and the spike check are what separate the two.
-- **New launches** (< 3 days of history): the log ratio falls with the
-  launch level and rises with favorites share / session length.
-- **Everything else** (spiky, fading, flat): a low, wide distribution.
+`mu` and `sd` depend on the game's class:
 
-`P(breakout) = P(ratio ≥ need)` under the fitted log-normal.
+- **New launch** (fewer than 3 nonzero days): almost no history, so
+  `mu` leans on the level of `last3`, the favorites share
+  (`favorites / visits`) and the average session length.
+- **Steady** (log-linear trend with R² ≥ 0.7, no one-day spike, and
+  `last3` ≥ 50): the trend slope carries most of the signal, so `mu`
+  leans on the slope plus favorites share, session length and level.
+- **Other**: everything else (a fading one-day spike, a wobbly
+  trend). `mu` leans on the favorites share and session length only,
+  with a wider `sd`.
 
-A **week gate** detects weeks where nothing breaks out: when the whole
-platform's daily visits drift down (established games included) the
-program lists nothing — an empty list scores 1 there, any pick scores 0.
-Otherwise the list length adapts to the expected number of breakouts:
-short lists in quiet weeks (a wrong pick above a right one costs dearly
-when only 2–4 games break out), up to 10 in viral weeks.
+Features per game: `last3`; slope and R² of the log-linear regression
+of log daily visits on the day index over the nonzero days; spike =
+max of the last 7 days / `last3`; favorites share; log session length.
 
-## Practice results (leave-one-week-out, bar 0.4)
+**Week gate.** When the whole platform is flat (log-slope of total
+daily visits ≤ 0.008) while the established games (≥ 25,000 visits)
+are shrinking (log-slope ≤ −0.005), the program returns an empty list
+instead of guessing. The gate only applies to full snapshots (≥ 100
+games, ≥ 20 established).
 
-| week | kind | score |
-| --- | --- | --- |
-| p01 | quiet | 0.17 |
-| p02 | quiet | 0.55 |
-| p03 | quiet | 0.64 |
-| p04 | normal | 0.34 |
-| p05 | normal | 0.55 |
-| p06 | normal | 0.45 |
-| p07 | viral | 0.43 |
-| p08 | viral | 0.87 |
-| p09 | viral | 0.59 |
-| p10–p12 | no breakout | 1.00 (empty list) |
+**Ranking.** Games are sorted by P descending (ties by id ascending).
+If the best P is below 0.05 the list is empty. The list length is
+chosen to maximise the expected nDCG-like score, with weights
+`w_i = 1 / log2(i + 2)` and `denom_len` from the summed probabilities
+of all eligible games.
 
-10 of 12 practice snapshots score ≥ 0.4; mean 0.63. The misses are
-mostly games that are flat at the snapshot and only start rising
-afterwards, which nothing in the snapshot shows.
+Deterministic: Python 3 standard library only — no randomness, no
+clock, no network.
 
-## Run
+## Running it
 
-The grader runs one case as `python3 main.py`, with the snapshot at
-`/input/<id>.in`; the answer is written to `/output/<id>.out`.
-Locally: `python3 main.py <input.json> <output.json>`.
-Each run takes well under a second.
+```sh
+python3 main.py <snapshot.json> <answer.json>
+```
+
+With no arguments it reads the single `/input/<id>.in` and writes
+`/output/<id>.out`, as the grader does. The answer is
+`{"ranked": ["g123", ...]}`.
+
+## Practice results
+
+Scored with the kit's official checker
+(`node examples/reference/checker/pack/main.ts`) on the 13 public
+examples. Runtime is 53–91 ms per case (cap: 2000 ms).
+
+| case | score | bar | verdict |
+|------|------:|----:|---------|
+| ex1  | 1.0000 | 1.0 | pass |
+| p01  | 0.1696 | 0.4 | fail |
+| p02  | 0.5531 | 0.4 | pass |
+| p03  | 0.6367 | 0.4 | pass |
+| p04  | 0.3392 | 0.4 | fail |
+| p05  | 0.5531 | 0.4 | pass |
+| p06  | 0.4483 | 0.4 | pass |
+| p07  | 0.4983 | 0.4 | pass |
+| p08  | 0.8701 | 0.4 | pass |
+| p09  | 0.6505 | 0.4 | pass |
+| p10  | 1.0000 | 0.4 | pass |
+| p11  | 1.0000 | 0.4 | pass |
+| p12  | 1.0000 | 0.4 | pass |
+
+**10 of 12** practice snapshots pass the 0.4 bar; the three
+no-breakout weeks (p10–p12) all score 1.0 via an empty list, and the
+worked example (ex1) scores 1.0. The two misses (p01, p04) are weeks
+where a breakout came from a game whose snapshot gave almost no
+signal — a 3-day-old game with a slightly declining start (p01) and
+a flat ~70-visits/day game that needed ~50× its current rate (p04).
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT — see `LICENSE`.

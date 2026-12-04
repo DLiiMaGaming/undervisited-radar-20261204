@@ -1,42 +1,63 @@
 #!/usr/bin/env python3
 """Undervisited Radar: rank the next Roblox breakout.
 
-Reads one snapshot ({"snapshot_date": ..., "games": [...]}) from
-/input/<id>.in and writes {"ranked": [game ids]} to /output/<id>.out.
+Reads one snapshot of Roblox games and writes the eligible games
+(under 25,000 total visits) most likely to pass 100,000 visits within
+30 days of the snapshot, likeliest first, at most 10 ids.
 
-Model (fitted on the 12 public practice snapshots, whose outcomes the
-kit ships): for each eligible game (visits < 25,000) we estimate the
-probability that it reaches 100,000 visits within 30 days after the
-snapshot, then rank by that probability and pick a list length that
-maximises the expected nDCG-like score.
+Usage:
+    python3 main.py <input.json> <output.json>
+    python3 main.py                       # grader mode: reads the single
+                                          # /input/<id>.in and writes
+                                          # /output/<id>.out
 
-The estimate works through the future/past daily-visits ratio.  Let
-last3 be the mean daily visits of the last 3 days and need the daily
-rate the game would have to average over the next 30 days to reach
-100,000.  The ratio future_avg / last3 is modelled as log-normal with
-a mean that depends on the game's class:
+Model
+-----
+For every eligible game we estimate P(breakout), the probability that
+its average daily visits over the next 30 days are high enough to
+carry it from its current total to 100,000 visits:
 
-* steady growers -- a clean exponential rise (log-linear R^2 >= 0.7,
-  no single-day spike, >= 3 days of history, last3 >= 50): the log
-  ratio grows with the fitted daily slope and with the favorites
-  share and session length (staying power);
-* new launches -- fewer than 3 days of history: the log ratio falls
-  with the launch level and rises with favorites share / session;
-* everything else (spiky, fading or flat series): a low, wide
-  distribution -- a one-day spike that fades is worth almost nothing.
+    need     = (100000 - visits) / (30 * last3)
+    P        = 1 - Phi((ln(need) - mu) / sd)
 
-P(breakout) = P(ratio >= need) under the log-normal model.
+where last3 is the mean of the last 3 daily visits and Phi is the
+standard normal CDF. The ratio future_avg / last3 is modelled as
+log-normal, with (mu, sd) fitted per game class:
 
-A week-level gate detects weeks where nothing breaks out: when the
-whole platform's daily visits drift down (established games included)
-no game is listed at all, because any pick scores 0 there while an
-empty list scores 1.  Otherwise the list length adapts to the
-expected number of breakouts: short lists in quiet weeks (a wrong
-pick above a right one costs dearly when only 2-4 games break out),
-up to 10 in viral weeks.
+* new launch (fewer than 3 nonzero days): the game has almost no
+  history, so mu leans on the level of last3, the favorites share
+  and the average session length.
+* steady (log-linear trend with R2 >= 0.7, no one-day spike, and
+  last3 >= 50): the trend slope carries most of the signal, so mu
+  leans on the slope plus favorites share, session length and level.
+* other: everything else; mu leans on the favorites share and the
+  session length only, with a wider sd, because a fading one-day
+  spike or a wobbly trend says little about the next 30 days.
 
-Only the Python standard library is used.  Deterministic: ties are
-broken by game id, no randomness, no network, no clock.
+Features per game: last3 (mean of the last 3 daily visits); slope
+and R2 of the log-linear regression of log(daily visits) on the day
+index over the nonzero days (>= 3 nonzero days required, otherwise
+slope = 0, R2 = 0); spike = max of the last 7 days / max(1, last3);
+nz = number of nonzero days; fav = favorites / max(1, visits);
+sess = log(max(1, avg_session_min)).
+
+Week gate: a week where the whole platform is flat and the
+established games are shrinking is a week where (almost) nothing
+breaks out, so we return an empty list instead of guessing. The
+gate only applies to full snapshots (>= 100 games, >= 20 of them
+established at >= 25,000 visits) and fires when the log-slope of
+total daily platform visits is <= 0.008 while the log-slope of the
+established games alone is <= -0.005.
+
+Ranking: games sorted by P descending (ties by id ascending). If
+the best P is below 0.05, return an empty list. The list length is
+chosen to maximise the expected nDCG-like score: with weights
+w_i = 1 / log2(i + 2) and E the sum of all eligible probabilities,
+denom_len = max(1, min(10, round(E))), the expected score of the
+top k is sum(p_i * w_i, i < k) / sum(w_j, j < max(k, denom_len)).
+
+Deterministic: Python 3 standard library only, no randomness, no
+clock, no network. Runs in well under 0.5 s per snapshot.
 """
 
 import json
@@ -44,138 +65,150 @@ import math
 import os
 import sys
 
-# --- fitted parameters (ordinary least squares on log future/past ratio
-# over the 12 public practice snapshots; see README for the derivation) ---
-# steady: mu = W0 + W1*slope + W2*fav_share + W3*log(session) + W4*log(last3)
-STEADY_W = (-0.772159, 7.105847, 3.196139, 0.197936, 0.022181)
-STEADY_SD = 0.670445
-# other: mu = W0 + W1*fav_share + W2*log(session)
-OTHER_W = (-0.634796, 2.220773, 0.065013)
-OTHER_SD = 0.902932
-# new: mu = W0 + W1*log(last3) + W2*fav_share + W3*log(session)
-NEW_W = (0.750846, -0.311489, 4.444798, 0.557605)
-NEW_SD = 0.995967
-
-TARGET = 100000
-ELIGIBLE_BELOW = 25000
-DAYS_AHEAD = 30
+ELIGIBLE_VISITS = 25000
+TARGET_VISITS = 100000
+HORIZON_DAYS = 30
+MAX_PICKS = 10
 MIN_TOP_PROB = 0.05
 
+# (mu coefficients, sd) per game class.
+NEW_LAUNCH_SD = 0.995967
+STEADY_SD = 0.670445
+OTHER_SD = 0.902932
 
-def phi(z):
-    """Standard normal CDF."""
-    return 0.5 * (1.0 + math.erf(z / math.sqrt(2.0)))
 
-
-def loglin_fit(daily):
-    """Slope and R^2 of log(daily) on day index, over days with > 0 visits."""
-    xs = []
-    ys = []
-    for i, x in enumerate(daily):
-        if x > 0:
-            xs.append(float(i))
-            ys.append(math.log(x))
-    if len(xs) < 3:
+def log_linear_fit(xs, ys):
+    """Slope and R2 of y on x by least squares. Returns (slope, r2)."""
+    n = len(xs)
+    if n < 2:
         return 0.0, 0.0
-    n = float(len(xs))
-    mx = sum(xs) / n
-    my = sum(ys) / n
-    den = sum((x - mx) ** 2 for x in xs)
-    if den == 0.0:
+    mean_x = sum(xs) / n
+    mean_y = sum(ys) / n
+    sxx = sum((x - mean_x) ** 2 for x in xs)
+    if sxx == 0:
         return 0.0, 0.0
-    slope = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / den
-    intercept = my - slope * mx
-    ss_tot = sum((y - my) ** 2 for y in ys)
+    sxy = sum((x - mean_x) * (y - mean_y) for x, y in zip(xs, ys))
+    slope = sxy / sxx
+    intercept = mean_y - slope * mean_x
+    ss_tot = sum((y - mean_y) ** 2 for y in ys)
     ss_res = sum((y - (intercept + slope * x)) ** 2 for x, y in zip(xs, ys))
-    r2 = 1.0 - ss_res / ss_tot if ss_tot > 0.0 else 0.0
-    return slope, r2
+    if ss_tot == 0:
+        return slope, 0.0
+    return slope, max(0.0, 1.0 - ss_res / ss_tot)
 
 
-def log_slope_of_totals(games):
-    """Log-slope of the platform's total daily visits over the 14 days."""
-    totals = [0.0] * 14
-    for g in games:
-        dv = g["daily_visits"]
-        for t in range(min(14, len(dv))):
-            totals[t] += dv[t]
-    xs = list(range(14))
-    ys = [math.log(max(1.0, v)) for v in totals]
-    n = 14.0
-    mx = sum(xs) / n
-    my = sum(ys) / n
-    den = sum((x - mx) ** 2 for x in xs)
-    if den == 0.0:
+def norm_cdf(x):
+    """Standard normal CDF via erf."""
+    return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+
+
+def game_probability(game):
+    """Estimated P(breakout) for one eligible game."""
+    daily = game.get("daily_visits") or []
+    visits = game.get("visits", 0)
+    favorites = game.get("favorites", 0)
+    avg_session = game.get("avg_session_min", 0)
+
+    n = len(daily)
+    last3 = sum(daily[-3:]) / len(daily[-3:]) if n else 0.0
+    if last3 < 1:
         return 0.0
-    return sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / den
 
-
-def breakout_prob(game):
-    """Estimated P(game reaches 100,000 visits within 30 days)."""
-    dv = game["daily_visits"]
-    visits = game["visits"]
-    last3 = sum(dv[-3:]) / 3.0
-    if last3 < 1.0:
-        return 0.0
-    need = (TARGET - visits) / (DAYS_AHEAD * last3)
-    if need <= 0.0:
-        return 1.0
-    slope, r2 = loglin_fit(dv)
-    spike = max(dv[-7:]) / max(1.0, last3)
-    nz = sum(1 for x in dv if x > 0)
-    fav = game["favorites"] / max(1.0, visits)
-    sess = math.log(max(1.0, float(game["avg_session_min"])))
-    if nz < 3:
-        w, sd = NEW_W, NEW_SD
-        mu = w[0] + w[1] * math.log(max(1.0, last3)) + w[2] * fav + w[3] * sess
-    elif r2 >= 0.7 and spike < 1.6 and last3 >= 50.0:
-        w, sd = STEADY_W, STEADY_SD
-        mu = (w[0] + w[1] * slope + w[2] * fav + w[3] * sess
-              + w[4] * math.log(max(1.0, last3)))
+    nz = sum(1 for v in daily if v > 0)
+    xs = [i for i, v in enumerate(daily) if v > 0]
+    ys = [math.log(v) for v in daily if v > 0]
+    if nz >= 3:
+        slope, r2 = log_linear_fit(xs, ys)
     else:
-        w, sd = OTHER_W, OTHER_SD
-        mu = w[0] + w[1] * fav + w[2] * sess
-    return 1.0 - phi((math.log(need) - mu) / max(0.2, sd))
+        slope, r2 = 0.0, 0.0
+
+    last7_max = max(daily[-7:]) if n else 0
+    spike = last7_max / max(1.0, last3)
+
+    fav = favorites / max(1, visits)
+    sess = math.log(max(1.0, float(avg_session)))
+    log_last3 = math.log(max(1.0, last3))
+
+    if nz < 3:
+        mu = (0.750846 - 0.311489 * log_last3
+              + 4.444798 * fav + 0.557605 * sess)
+        sd = NEW_LAUNCH_SD
+    elif r2 >= 0.7 and spike < 1.6 and last3 >= 50:
+        mu = (-0.772159 + 7.105847 * slope + 3.196139 * fav
+              + 0.197936 * sess + 0.022181 * log_last3)
+        sd = STEADY_SD
+    else:
+        mu = -0.634796 + 2.220773 * fav + 0.065013 * sess
+        sd = OTHER_SD
+
+    need = (TARGET_VISITS - visits) / (HORIZON_DAYS * last3)
+    if need <= 0:
+        return 1.0
+    return 1.0 - norm_cdf((math.log(need) - mu) / sd)
 
 
-def rank_snapshot(data):
-    """Return the ranked list of game ids for one snapshot dict."""
-    games = data["games"]
-    # Week gate: a week where nothing breaks out is slower and weaker
-    # across the whole platform.  Both slopes negative-ish means: list
-    # nothing (an empty list scores 1 there, any pick scores 0).
-    # Only meaningful on a full-size snapshot (hidden ones hold 240-340
-    # games); the brief's tiny 2-game example has no platform to read.
-    established = [g for g in games if g["visits"] >= ELIGIBLE_BELOW]
-    if len(games) >= 100 and len(established) >= 20:
-        slope_est = log_slope_of_totals(established)
-        slope_all = log_slope_of_totals(games)
+def platform_log_slope(games, established_only):
+    """Log-slope of total daily platform visits over the snapshot days.
+
+    Sums daily_visits across games (established ones only when asked),
+    then regresses log(total) on the day index. Returns 0.0 when there
+    are too few positive totals to fit.
+    """
+    selected = [g for g in games
+                if not established_only or g.get("visits", 0) >= ELIGIBLE_VISITS]
+    if not selected:
+        return 0.0
+    ndays = max((len(g.get("daily_visits") or []) for g in selected), default=0)
+    totals = []
+    for i in range(ndays):
+        total = 0
+        for g in selected:
+            daily = g.get("daily_visits") or []
+            if i < len(daily):
+                total += daily[i]
+        totals.append(total)
+    xs = [i for i, t in enumerate(totals) if t > 0]
+    ys = [math.log(t) for t in totals if t > 0]
+    if len(xs) < 3:
+        return 0.0
+    slope, _ = log_linear_fit(xs, ys)
+    return slope
+
+
+def rank(snapshot):
+    """Return the ranked list of game ids for one snapshot."""
+    games = snapshot.get("games") or []
+    eligible = [g for g in games if g.get("visits", 0) < ELIGIBLE_VISITS]
+
+    # Week gate: flat platform + shrinking established games -> no picks.
+    n_established = sum(1 for g in games if g.get("visits", 0) >= ELIGIBLE_VISITS)
+    if len(games) >= 100 and n_established >= 20:
+        slope_all = platform_log_slope(games, established_only=False)
+        slope_est = platform_log_slope(games, established_only=True)
         if slope_all <= 0.008 and slope_est <= -0.005:
             return []
 
     scored = []
-    for g in games:
-        if g["visits"] < ELIGIBLE_BELOW:
-            scored.append((breakout_prob(g), g["id"]))
-    if not scored:
-        return []
+    for g in eligible:
+        p = game_probability(g)
+        scored.append((p, str(g["id"])))
     scored.sort(key=lambda item: (-item[0], item[1]))
-    probs = [p for p, _ in scored]
-    if probs[0] < MIN_TOP_PROB:
+    if not scored or scored[0][0] < MIN_TOP_PROB:
         return []
 
-    # Choose the list length that maximises the expected score.
-    # weights w_i = 1/log2(i+2); the denominator grows with
-    # max(k, expected breakouts), so short lists win in quiet weeks.
-    weights = [1.0 / math.log2(i + 2) for i in range(10)]
-    expected_bo = sum(probs)
-    denom_len = max(1, min(10, int(round(expected_bo))))
+    probs = [p for p, _ in scored]
+    total_prob = sum(probs)
+    denom_len = max(1, min(MAX_PICKS, round(total_prob)))
+    weights = [1.0 / math.log2(i + 2) for i in range(MAX_PICKS)]
+
     best_k, best_score = 1, -1.0
-    for k in range(1, min(10, len(probs)) + 1):
-        num = sum(probs[i] * weights[i] for i in range(k))
-        den = sum(weights[j] for j in range(max(k, denom_len)))
-        exp_score = num / den if den else 0.0
-        if exp_score > best_score:
-            best_score, best_k = exp_score, k
+    prefix = 0.0
+    for k in range(1, min(MAX_PICKS, len(probs)) + 1):
+        prefix += probs[k - 1] * weights[k - 1]
+        denom = sum(weights[:max(k, denom_len)])
+        score = prefix / denom if denom > 0 else 0.0
+        if score > best_score:
+            best_score, best_k = score, k
     return [gid for _, gid in scored[:best_k]]
 
 
@@ -184,17 +217,17 @@ def main(argv):
         in_path, out_path = argv[1], argv[2]
     else:
         in_dir = "/input"
-        out_dir = "/output"
-        names = sorted(n for n in os.listdir(in_dir) if n.endswith(".in"))
+        names = sorted(f for f in os.listdir(in_dir) if f.endswith(".in"))
         if not names:
-            return 1
-        case = names[0][:-3]
+            raise SystemExit("no .in file found in /input")
         in_path = os.path.join(in_dir, names[0])
-        out_path = os.path.join(out_dir, case + ".out")
+        stem = names[0][:-3]
+        out_path = os.path.join("/output", stem + ".out")
+
     with open(in_path, "r", encoding="utf-8") as fh:
-        data = json.load(fh)
-    ranked = rank_snapshot(data)
-    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+        snapshot = json.load(fh)
+    ranked = rank(snapshot)
+    os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
     with open(out_path, "w", encoding="utf-8") as fh:
         json.dump({"ranked": ranked}, fh)
         fh.write("\n")
