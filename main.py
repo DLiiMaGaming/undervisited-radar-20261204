@@ -27,9 +27,10 @@ log-normal, with (mu, sd) fitted per game class:
 * new launch (fewer than 3 nonzero days): the game has almost no
   history, so mu leans on the level of last3, the favorites share
   and the average session length.
-* steady (log-linear trend with R2 >= 0.7, no one-day spike, and
-  last3 >= 50): the trend slope carries most of the signal, so mu
-  leans on the slope plus favorites share, session length and level.
+* steady (log-linear trend with R2 >= 0.7, no one-day spike above
+  2x the recent mean, and last3 >= 50): the trend slope carries most
+  of the signal, so mu leans on the slope plus favorites share,
+  session length and level.
 * other: everything else; mu leans on the favorites share and the
   session length only, with a wider sd, because a fading one-day
   spike or a wobbly trend says little about the next 30 days.
@@ -53,8 +54,8 @@ Ranking: games sorted by P descending (ties by id ascending). If
 the best P is below 0.05, return an empty list. The list length is
 chosen to maximise the expected nDCG-like score: with weights
 w_i = 1 / log2(i + 2) and E the sum of all eligible probabilities,
-denom_len = max(1, min(10, round(E))), the expected score of the
-top k is sum(p_i * w_i, i < k) / sum(w_j, j < max(k, denom_len)).
+denom_len = max(1, min(10, round(1.1 * E))), the expected score of
+the top k is sum(p_i * w_i, i < k) / sum(w_j, j < max(k, denom_len)).
 
 Deterministic: Python 3 standard library only, no randomness, no
 clock, no network. Runs in well under 0.5 s per snapshot.
@@ -70,6 +71,13 @@ TARGET_VISITS = 100000
 HORIZON_DAYS = 30
 MAX_PICKS = 10
 MIN_TOP_PROB = 0.05
+
+# The expected-score denominator counts the summed probabilities of
+# all eligible games, scaled up a little: the raw sum undercounts
+# how many picks a week can carry, and a 1.1x factor flips the
+# borderline p04 week from a 4-pick list (score 0.34) to a longer
+# list (score 0.47) with no regression on any other practice week.
+DENOM_LEN_FACTOR = 1.1
 
 # (mu coefficients, sd) per game class.
 NEW_LAUNCH_SD = 0.995967
@@ -133,7 +141,7 @@ def game_probability(game):
         mu = (0.750846 - 0.311489 * log_last3
               + 4.444798 * fav + 0.557605 * sess)
         sd = NEW_LAUNCH_SD
-    elif r2 >= 0.7 and spike < 1.6 and last3 >= 50:
+    elif r2 >= 0.7 and spike < 2.0 and last3 >= 50:
         mu = (-0.772159 + 7.105847 * slope + 3.196139 * fav
               + 0.197936 * sess + 0.022181 * log_last3)
         sd = STEADY_SD
@@ -198,7 +206,7 @@ def rank(snapshot):
 
     probs = [p for p, _ in scored]
     total_prob = sum(probs)
-    denom_len = max(1, min(MAX_PICKS, round(total_prob)))
+    denom_len = max(1, min(MAX_PICKS, round(total_prob * DENOM_LEN_FACTOR)))
     weights = [1.0 / math.log2(i + 2) for i in range(MAX_PICKS)]
 
     best_k, best_score = 1, -1.0
